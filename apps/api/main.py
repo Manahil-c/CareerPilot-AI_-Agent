@@ -97,3 +97,17 @@ def evaluate_job(request: JobDescriptionRequest):
             "job availability require separate verification."
         )
     }
+
+from fastapi import Query
+from careerpilot.recommendations.engine import recommend_jobs
+
+
+@app.get("/jobs/recommend")
+def get_job_recommendations(
+    country: str = "Pakistan",
+    limit: int = Query(default=10, ge=1, le=50),
+):
+    return recommend_jobs(
+        candidate_country=country,
+        limit=limit,
+    )
