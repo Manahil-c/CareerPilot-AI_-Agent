@@ -1,13 +1,12 @@
-﻿# Python virtual environment
+﻿# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
 .venv/
 venv/
-
-# Python cache
-__pycache__/
-*.pyc
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
+*.egg-info/
+dist/
+build/
 
 # Environment variables and secrets
 .env
@@ -15,24 +14,40 @@ __pycache__/
 !.env.example
 *.pem
 *.key
+secrets.json
 
 # Personal candidate information
+data/candidate_resume.json
 data/candidate_profile.json
-data/cv/
 data/resumes/
 
-# Local databases
-*.db
-*.sqlite
-*.sqlite3
+# Local employer cache
+data/employer_sources.json
 
-# Logs
-*.log
-logs/
+# Generated files
+outputs/
+
+# CareerPilot development backups
+src/careerpilot/**/*_backup.py
+src/careerpilot/**/*_before_*.py
+src/careerpilot/**/*_phase*_backup.py
+
+# Additional backup naming patterns
+*_backup.py
+*_before_*.py
+
+# Local duplicate project folder
+CareerPilot-AI_-Agent/
+
+# Node
+node_modules/
 
 # IDE
 .vscode/
 .idea/
+
+# Logs
+*.log
 
 # Operating system
 .DS_Store
