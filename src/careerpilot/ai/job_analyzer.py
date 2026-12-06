@@ -2,7 +2,7 @@
 import re
 from html import unescape
 
-from careerpilot.ai.ai_provider import generate_ai_json
+from careerpilot.ai.cached_extraction import generate_cached_job_requirements
 
 from careerpilot.services.profile_service import load_candidate_profile
 
@@ -295,7 +295,7 @@ JSON STRUCTURE:
 }}
 """
 
-    extracted = generate_ai_json(prompt)
+    extracted = generate_cached_job_requirements(prompt)
 
     if not isinstance(extracted, dict):
         raise ValueError(

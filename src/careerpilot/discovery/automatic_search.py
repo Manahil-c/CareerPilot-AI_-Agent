@@ -1,14 +1,17 @@
 """
 CareerPilot AI - Unified Automatic Job Discovery
 
-Combines:
+Features:
 - Configured Greenhouse employers
 - Configured Lever employers
-- Cached verified employers
 - Automatically discovered employers
+- Employer-source caching
+- Job-result caching
+- Cache expiration
+- Source-level error handling
+- Deduplication
 
-New employer sources are cached only after
-their public recruitment API responds successfully.
+Cached jobs are not considered freshly verified.
 """
 
 from datetime import datetime, timezone
@@ -27,35 +30,52 @@ from careerpilot.discovery.employer_cache import (
     save_employer_cache,
 )
 
+from careerpilot.discovery.job_cache import (
+    load_job_cache,
+    save_job_cache,
+)
+
 
 LEVER_BOARDS = {}
+
+DEFAULT_CACHE_TTL = 60
 
 
 def search_all_sources(
     auto_discover: bool = False,
     max_new_employers: int = 5,
+    use_cache: bool = True,
+    cache_ttl_minutes: int = DEFAULT_CACHE_TTL,
 ) -> dict:
     """
-    Search configured, cached and newly discovered employers.
+    Retrieve jobs from configured, cached and newly
+    discovered employer recruitment boards.
 
-    Cached employers are reused even if web search fails.
+    A cache hit avoids another employer API request.
 
-    Results are preliminary published job records.
+    Cached results retain their original retrieval time.
     """
 
-    if type(max_new_employers) is not int:
-        raise ValueError(
-            "max_new_employers must be an integer."
-        )
-
-    if not 0 <= max_new_employers <= 20:
+    if (
+        type(max_new_employers) is not int
+        or not 0 <= max_new_employers <= 20
+    ):
         raise ValueError(
             "max_new_employers must be between 0 and 20."
+        )
+
+    if (
+        type(cache_ttl_minutes) is not int
+        or cache_ttl_minutes < 1
+    ):
+        raise ValueError(
+            "cache_ttl_minutes must be a positive integer."
         )
 
     all_jobs = []
     errors = []
     source_results = []
+    newly_verified = []
 
     checked_at = datetime.now(
         timezone.utc
@@ -63,7 +83,14 @@ def search_all_sources(
 
     sources = {}
 
-    # 1. Add configured Greenhouse employers.
+    cache_hits = 0
+    cache_misses = 0
+    api_requests = 0
+
+    # -----------------------------------------------
+    # 1. Configured Greenhouse employers
+    # -----------------------------------------------
+
     for company, token in COMPANY_BOARDS.items():
 
         key = ("greenhouse", token.lower())
@@ -76,7 +103,10 @@ def search_all_sources(
             "cached": False,
         }
 
-    # 2. Add configured Lever employers.
+    # -----------------------------------------------
+    # 2. Configured Lever employers
+    # -----------------------------------------------
+
     for company, token in LEVER_BOARDS.items():
 
         key = ("lever", token.lower())
@@ -89,7 +119,10 @@ def search_all_sources(
             "cached": False,
         }
 
-    # 3. Load previously verified employers.
+    # -----------------------------------------------
+    # 3. Previously verified employer sources
+    # -----------------------------------------------
+
     cached_employers = get_cached_employers(
         verified_only=True
     )
@@ -99,8 +132,10 @@ def search_all_sources(
         platform = employer["platform"]
         token = employer["board_token"]
 
-        # Exclude demonstration boards.
-        if platform == "lever" and token.lower() == "leverdemo":
+        if (
+            platform == "lever"
+            and token.lower() == "leverdemo"
+        ):
             continue
 
         key = (platform, token.lower())
@@ -116,7 +151,10 @@ def search_all_sources(
             "cached": True,
         }
 
-    # 4. Discover additional employers.
+    # -----------------------------------------------
+    # 4. Automatic employer discovery
+    # -----------------------------------------------
+
     if auto_discover and max_new_employers > 0:
 
         discovery = discover_career_sources(
@@ -143,7 +181,10 @@ def search_all_sources(
             platform = employer["platform"]
             token = employer["board_token"]
 
-            if platform == "lever" and token.lower() == "leverdemo":
+            if (
+                platform == "lever"
+                and token.lower() == "leverdemo"
+            ):
                 continue
 
             key = (platform, token.lower())
@@ -161,8 +202,9 @@ def search_all_sources(
 
             added += 1
 
-    # 5. Retrieve jobs from all employer sources.
-    newly_verified = []
+    # -----------------------------------------------
+    # 5. Retrieve jobs using cache or official API
+    # -----------------------------------------------
 
     for source in sources.values():
 
@@ -170,41 +212,137 @@ def search_all_sources(
         platform = source["platform"]
         token = source["board_token"]
 
+        jobs = []
+        cache_status = "disabled"
+        source_checked_at = None
+        retrieved_from_api = False
+
         try:
 
-            if platform == "greenhouse":
+            if use_cache:
 
-                jobs = fetch_greenhouse_jobs(token)
-
-                for job in jobs:
-                    job["company"] = company
-                    job["source"] = "greenhouse"
-                    job["board_token"] = token
-
-            elif platform == "lever":
-
-                jobs = fetch_lever_jobs(
+                cached_result = load_job_cache(
+                    platform,
                     token,
-                    company,
+                    ttl_minutes=cache_ttl_minutes,
                 )
 
-            else:
-                continue
+                cache_status = cached_result["status"]
 
-            all_jobs.extend(jobs)
+                if cache_status == "hit":
+
+                    jobs = cached_result["jobs"]
+
+                    source_checked_at = cached_result[
+                        "cached_at"
+                    ]
+
+                    cache_hits += 1
+
+                else:
+                    cache_misses += 1
+
+            # Fetch from the official recruitment API
+            # when no valid cached result is available.
+
+            if not use_cache or cache_status != "hit":
+
+                api_requests += 1
+
+                if platform == "greenhouse":
+
+                    jobs = fetch_greenhouse_jobs(token)
+
+                elif platform == "lever":
+
+                    jobs = fetch_lever_jobs(
+                        token,
+                        company,
+                    )
+
+                else:
+                    continue
+
+                retrieved_from_api = True
+
+                source_checked_at = datetime.now(
+                    timezone.utc
+                ).isoformat()
+
+                if use_cache:
+
+                    try:
+                        save_job_cache(
+                            platform,
+                            token,
+                            jobs,
+                        )
+
+                    except Exception as error:
+
+                        errors.append({
+                            "type": "job_cache_write",
+                            "company": company,
+                            "error": str(error),
+                        })
+
+            # ---------------------------------------
+            # 6. Normalize job metadata
+            # ---------------------------------------
+
+            normalized_jobs = []
+
+            for original_job in jobs:
+
+                if not isinstance(original_job, dict):
+                    continue
+
+                job = original_job.copy()
+
+                job["company"] = company
+                job["source"] = platform
+                job["board_token"] = token
+
+                job["job_cache_status"] = (
+                    "cached"
+                    if cache_status == "hit"
+                    else "fresh"
+                )
+
+                job["source_checked_at"] = (
+                    source_checked_at
+                )
+
+                normalized_jobs.append(job)
+
+            all_jobs.extend(normalized_jobs)
 
             source_results.append({
                 "company": company,
                 "source": platform,
-                "jobs_found": len(jobs),
-                "discovered_automatically": source["discovered"],
-                "loaded_from_cache": source["cached"],
+                "jobs_found": len(normalized_jobs),
+                "discovered_automatically": (
+                    source["discovered"]
+                ),
+                "loaded_from_cache": (
+                    source["cached"]
+                ),
+                "job_cache_status": (
+                    "hit"
+                    if cache_status == "hit"
+                    else "fresh"
+                ),
+                "source_checked_at": source_checked_at,
                 "status": "success",
             })
 
-            # A successful API response verifies board access,
-            # not individual application availability.
-            if source["discovered"] or source["cached"]:
+            # Only a successful official API request
+            # establishes current board accessibility.
+
+            if retrieved_from_api and (
+                source["discovered"]
+                or source["cached"]
+            ):
 
                 newly_verified.append({
                     "company": company,
@@ -223,25 +361,35 @@ def search_all_sources(
                 "error": str(error),
             })
 
-    # 6. Save successfully accessed discovered sources.
-    cache_error = None
+    # -----------------------------------------------
+    # 7. Save newly verified employer sources
+    # -----------------------------------------------
 
     if newly_verified:
 
         try:
-            save_employer_cache(newly_verified)
+            save_employer_cache(
+                newly_verified
+            )
 
         except Exception as error:
 
-            cache_error = str(error)
-
             errors.append({
-                "type": "cache_write",
-                "error": cache_error,
+                "type": "employer_cache_write",
+                "error": str(error),
             })
 
-    # 7. Deduplicate combined vacancies.
-    unique_jobs = deduplicate_jobs(all_jobs)
+    # -----------------------------------------------
+    # 8. Deduplicate combined job records
+    # -----------------------------------------------
+
+    unique_jobs = deduplicate_jobs(
+        all_jobs
+    )
+
+    # -----------------------------------------------
+    # 9. Return discovery results
+    # -----------------------------------------------
 
     return {
         "total_jobs": len(unique_jobs),
@@ -249,7 +397,29 @@ def search_all_sources(
         "sources": source_results,
         "errors": errors,
         "checked_at": checked_at,
-        "automatic_discovery_enabled": auto_discover,
-        "cached_employers_loaded": len(cached_employers),
-        "new_employers_verified": len(newly_verified),
+
+        "automatic_discovery_enabled": (
+            auto_discover
+        ),
+
+        "cached_employers_loaded": len(
+            cached_employers
+        ),
+
+        "new_employers_verified": len(
+            newly_verified
+        ),
+
+        "job_cache_enabled": use_cache,
+        "job_cache_hits": cache_hits,
+        "job_cache_misses": cache_misses,
+        "job_api_requests": api_requests,
+
+        "note": (
+            "Fresh records were retrieved from public "
+            "employer APIs. Cached records reflect an "
+            "earlier retrieval and require fresh "
+            "verification before being described as "
+            "currently available."
+        ),
     }

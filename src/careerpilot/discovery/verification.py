@@ -1,6 +1,30 @@
-﻿from datetime import datetime, timezone
+﻿"""
+CareerPilot AI - Vacancy Verification
 
-from careerpilot.discovery.greenhouse import fetch_greenhouse_jobs
+Distinguishes between:
+- Freshly retrieved employer listings
+- Cached employer listings
+- Jobs missing from fresh listings
+- Jobs that cannot be verified
+
+Cached records are not proof of current availability.
+"""
+
+from datetime import datetime, timezone
+
+from careerpilot.discovery.greenhouse import (
+    fetch_greenhouse_jobs,
+)
+
+from careerpilot.discovery.lever import (
+    fetch_lever_jobs,
+)
+
+
+def utc_now():
+    """Return the current UTC timestamp."""
+
+    return datetime.now(timezone.utc).isoformat()
 
 
 def verify_jobs_against_snapshot(
@@ -8,59 +32,179 @@ def verify_jobs_against_snapshot(
     published_jobs: list[dict],
 ) -> list[dict]:
     """
-    Verify multiple jobs against a freshly retrieved
-    company job-board snapshot.
+    Verify jobs against supplied employer-board records.
 
-    No additional API calls are made here.
+    Fresh records can establish published status.
+
+    Cached records are labeled cached_unverified.
+
+    This function does not make network requests.
     """
 
-    checked_at = datetime.now(timezone.utc).isoformat()
+    published_lookup = {}
 
-    published_lookup = {
-        (
-            item.get("board_token"),
-            str(item.get("job_id")),
-        ): item
-        for item in published_jobs
-    }
+    for item in published_jobs:
+
+        if not isinstance(item, dict):
+            continue
+
+        platform = item.get("source") or "greenhouse"
+        board_token = item.get("board_token")
+        job_id = item.get("job_id")
+
+        if not board_token or job_id is None:
+            continue
+
+        key = (
+            str(platform).lower(),
+            str(board_token).lower(),
+            str(job_id),
+        )
+
+        published_lookup[key] = item
+
+    # Track which board snapshots are available
+    # and whether they came from a cache.
+    board_snapshots = {}
+
+    for item in published_jobs:
+
+        if not isinstance(item, dict):
+            continue
+
+        platform = item.get("source") or "greenhouse"
+        token = item.get("board_token")
+
+        if not token:
+            continue
+
+        key = (
+            str(platform).lower(),
+            str(token).lower(),
+        )
+
+        status = item.get(
+                "job_cache_status",
+            "fresh",
+        )
+
+        if status == "cached":
+            board_snapshots.setdefault(key, "cached")
+        else:
+            board_snapshots[key] = "fresh"
 
     results = []
 
     for job in jobs:
+
         enriched = job.copy()
 
-        board_token = job.get("board_token")
-        job_id = str(job.get("job_id") or "")
+        platform = str(
+            job.get("source") or "greenhouse"
+        ).lower()
 
-        if not board_token or not job_id:
-            availability = "unverified"
+        board_token = job.get("board_token")
+        job_id = job.get("job_id")
+
+        availability = "unverified"
+        reason = "Verification information unavailable."
+        checked_at = None
+
+        if not board_token or job_id is None:
+
             reason = "Missing board token or job ID."
 
         else:
-            key = (board_token, job_id)
 
-            published = published_lookup.get(key)
+            board_key = (
+                platform,
+                str(board_token).lower(),
+            )
+
+            job_key = (
+                platform,
+                str(board_token).lower(),
+                str(job_id),
+            )
+
+            published = published_lookup.get(job_key)
+
+            snapshot_status = board_snapshots.get(
+                board_key
+            )
 
             if published:
-                availability = "published"
-                reason = (
-                    "Vacancy is present in the latest "
-                    "company job-board snapshot."
+
+                cache_status = published.get(
+                    "job_cache_status",
+                    "fresh",
                 )
 
-                enriched["official_url"] = published.get(
+                checked_at = published.get(
+                    "source_checked_at"
+                )
+
+                if cache_status == "cached":
+
+                    availability = "cached_unverified"
+
+                    reason = (
+                        "Vacancy was present in an earlier "
+                        "employer-board snapshot. "
+                        "Current availability has not "
+                        "been rechecked."
+                    )
+
+                else:
+
+                    availability = "published"
+
+                    reason = (
+                        "Vacancy was present in a freshly "
+                        "retrieved employer-board snapshot."
+                    )
+
+                    if not checked_at:
+                        checked_at = utc_now()
+
+                official_url = published.get(
                     "official_url"
                 )
 
-            else:
+                if official_url:
+                    enriched["official_url"] = official_url
+
+            elif snapshot_status == "fresh":
+
                 availability = "not_listed"
+
+                checked_at = utc_now()
+
                 reason = (
                     "Vacancy was not found in the "
-                    "latest company job-board snapshot."
+                    "fresh employer-board snapshot."
+                )
+
+            elif snapshot_status == "cached":
+
+                availability = "unverified"
+
+                reason = (
+                    "Vacancy was not found in cached "
+                    "records. A fresh check is required."
+                )
+
+            else:
+
+                reason = (
+                    "No usable employer-board snapshot "
+                    "was available for verification."
                 )
 
         enriched["availability"] = availability
+
         enriched["availability_reason"] = reason
+
         enriched["availability_checked_at"] = checked_at
 
         results.append(enriched)
@@ -70,36 +214,89 @@ def verify_jobs_against_snapshot(
 
 def verify_job_availability(job: dict) -> dict:
     """
-    Verify one vacancy against a fresh company board.
+    Check one vacancy using a fresh employer API request.
 
-    Kept for compatibility with existing CareerPilot code.
+    Supports Greenhouse and Lever.
+
+    An API failure produces unverified status.
     """
 
-    board_token = job.get("board_token")
+    platform = str(
+        job.get("source") or "greenhouse"
+    ).lower()
 
-    if not board_token or not job.get("job_id"):
+    board_token = job.get("board_token")
+    job_id = job.get("job_id")
+
+    if not board_token or job_id is None:
+
         return {
             "availability": "unverified",
             "reason": "Missing board token or job ID.",
+            "checked_at": None,
         }
 
     try:
-        published_jobs = fetch_greenhouse_jobs(board_token)
+
+        if platform == "greenhouse":
+
+            published_jobs = fetch_greenhouse_jobs(
+                board_token
+            )
+
+        elif platform == "lever":
+
+            published_jobs = fetch_lever_jobs(
+                board_token,
+                job.get("company"),
+            )
+
+        else:
+
+            return {
+                "availability": "unverified",
+                "reason": "Unsupported recruitment platform.",
+                "checked_at": None,
+            }
+
+        checked_at = utc_now()
+
+        # Normalize the fresh records.
+        normalized = []
+
+        for item in published_jobs:
+
+            record = item.copy()
+
+            record["source"] = platform
+            record["board_token"] = board_token
+
+            record["job_cache_status"] = "fresh"
+
+            record["source_checked_at"] = checked_at
+
+            normalized.append(record)
 
         verified = verify_jobs_against_snapshot(
             [job],
-            published_jobs,
+            normalized,
         )[0]
 
         return {
             "availability": verified["availability"],
             "reason": verified["availability_reason"],
-            "checked_at": verified["availability_checked_at"],
-            "official_url": verified.get("official_url"),
+            "checked_at": verified[
+                "availability_checked_at"
+            ],
+            "official_url": verified.get(
+                "official_url"
+            ),
         }
 
     except Exception as error:
+
         return {
             "availability": "unverified",
             "reason": str(error),
+            "checked_at": None,
         }

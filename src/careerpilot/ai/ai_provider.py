@@ -1,18 +1,18 @@
 """
 CareerPilot AI - Multi-AI Provider Manager
 
-Supported providers:
+Supports:
 - Google Gemini
 - Anthropic Claude
 - OpenAI
-- Ollama
+- Local Ollama / Qwen
 
 Features:
-- Multiple AI providers
-- Automatic fallback
-- Environment-based API keys
-- JSON response handling
-- Basic error handling
+- Configurable provider order
+- Automatic provider fallback
+- Provider and model identification
+- Structured JSON responses
+- Backward-compatible generate_ai_json()
 """
 
 import os
@@ -21,6 +21,7 @@ import logging
 
 import ollama
 from dotenv import load_dotenv
+
 
 load_dotenv()
 
@@ -31,9 +32,15 @@ class AIProviderManager:
 
     def __init__(self):
 
+        configured = os.getenv(
+            "AI_PROVIDERS",
+            "gemini,ollama",
+        )
+
         self.providers = [
-            "gemini",
-            "ollama",
+            provider.strip().lower()
+            for provider in configured.split(",")
+            if provider.strip()
         ]
 
         self.ollama_model = os.getenv(
@@ -56,7 +63,42 @@ class AIProviderManager:
             "gpt-4.1-mini",
         )
 
-    def generate_json(self, prompt: str) -> dict:
+    def get_model_name(self, provider: str) -> str:
+        """Return the configured model for a provider."""
+
+        models = {
+            "gemini": self.gemini_model,
+            "claude": self.claude_model,
+            "openai": self.openai_model,
+            "ollama": self.ollama_model,
+        }
+
+        if provider not in models:
+            raise ValueError(
+                f"Unsupported AI provider: {provider}"
+            )
+
+        return models[provider]
+
+    def generate_json_with_metadata(
+        self,
+        prompt: str,
+    ) -> dict:
+        """
+        Generate JSON and identify the successful provider.
+
+        Returns:
+            {
+                "provider": "...",
+                "model": "...",
+                "result": {...}
+            }
+        """
+
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(
+                "Prompt must be a non-empty string."
+            )
 
         errors = []
 
@@ -70,22 +112,21 @@ class AIProviderManager:
                 )
 
                 if provider == "gemini":
-
                     result = self._gemini(prompt)
 
                 elif provider == "claude":
-
                     result = self._claude(prompt)
 
                 elif provider == "openai":
-
                     result = self._openai(prompt)
 
                 elif provider == "ollama":
-
                     result = self._ollama(prompt)
 
                 else:
+                    errors.append(
+                        f"{provider}: unsupported provider"
+                    )
                     continue
 
                 if not isinstance(result, dict):
@@ -98,7 +139,11 @@ class AIProviderManager:
                     provider,
                 )
 
-                return result
+                return {
+                    "provider": provider,
+                    "model": self.get_model_name(provider),
+                    "result": result,
+                }
 
             except Exception as exc:
 
@@ -117,6 +162,20 @@ class AIProviderManager:
             + ", ".join(errors)
         )
 
+    def generate_json(self, prompt: str) -> dict:
+        """
+        Backward-compatible method.
+
+        Existing CareerPilot modules expect only
+        the AI-generated JSON dictionary.
+        """
+
+        response = self.generate_json_with_metadata(
+            prompt
+        )
+
+        return response["result"]
+
     def _gemini(self, prompt):
 
         from google import genai
@@ -125,9 +184,13 @@ class AIProviderManager:
         api_key = os.getenv("GEMINI_API_KEY")
 
         if not api_key:
-            raise ValueError("GEMINI_API_KEY missing")
+            raise ValueError(
+                "GEMINI_API_KEY missing"
+            )
 
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key
+        )
 
         response = client.models.generate_content(
             model=self.gemini_model,
@@ -146,7 +209,9 @@ class AIProviderManager:
         api_key = os.getenv("ANTHROPIC_API_KEY")
 
         if not api_key:
-            raise ValueError("ANTHROPIC_API_KEY missing")
+            raise ValueError(
+                "ANTHROPIC_API_KEY missing"
+            )
 
         client = anthropic.Anthropic(
             api_key=api_key,
@@ -183,7 +248,9 @@ class AIProviderManager:
         api_key = os.getenv("OPENAI_API_KEY")
 
         if not api_key:
-            raise ValueError("OPENAI_API_KEY missing")
+            raise ValueError(
+                "OPENAI_API_KEY missing"
+            )
 
         client = OpenAI(
             api_key=api_key,
@@ -194,13 +261,13 @@ class AIProviderManager:
         response = client.chat.completions.create(
             model=self.openai_model,
             temperature=0,
-            response_format={"type": "json_object"},
+            response_format={
+                "type": "json_object"
+            },
             messages=[
                 {
                     "role": "system",
-                    "content": (
-                        "Return only valid JSON."
-                    ),
+                    "content": "Return only valid JSON.",
                 },
                 {
                     "role": "user",
@@ -224,7 +291,9 @@ class AIProviderManager:
                 }
             ],
             format="json",
-            options={"temperature": 0},
+            options={
+                "temperature": 0,
+            },
         )
 
         return json.loads(
@@ -233,5 +302,28 @@ class AIProviderManager:
 
 
 def generate_ai_json(prompt: str) -> dict:
+    """
+    Existing interface used by job_analyzer
+    and cv_optimizer.
+    """
+
     manager = AIProviderManager()
+
     return manager.generate_json(prompt)
+
+
+def generate_ai_json_with_metadata(
+    prompt: str,
+) -> dict:
+    """
+    Provider-aware interface for future caching.
+
+    Returns the successful provider, model,
+    and extracted JSON.
+    """
+
+    manager = AIProviderManager()
+
+    return manager.generate_json_with_metadata(
+        prompt
+    )

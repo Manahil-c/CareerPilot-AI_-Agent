@@ -135,7 +135,7 @@ def recommend_jobs(
 
     for job in verified_jobs:
 
-        if job.get("availability") != "published":
+        if job.get("availability") not in ("published", "cached_unverified"):
             continue
 
         remote = classify_remote_eligibility(
